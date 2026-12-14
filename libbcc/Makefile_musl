@@ -37,13 +37,15 @@ STATIC_OBJS := $(addprefix $(STATIC_OBJDIR)/,$(OBJS))
 STATIC_OBJS_C := $(addprefix $(STATIC_OBJDIR)/,$(OBJS_C))
 
 build: $(STATIC_OBJS) $(STATIC_OBJS_C)
-	$(AR) qc libbcc.a $(STATIC_OBJS) $(STATIC_OBJS_C)
+	$(AR) rcs libbcc.a $(STATIC_OBJS) $(STATIC_OBJS_C)
 
 $(STATIC_OBJDIR) $(STATIC_OBJDIR_C):
 	$(call msg,MKDIR,$@)
 	$(Q)mkdir -p $@/usdt
 
-CFLAGS_CXX ?= -I$(BCCDIR_SRC) \
+CFLAGS_CXX ?= -I$(STATIC_OBJDIR) \
+	-I. \
+	-I$(BCCDIR_SRC) \
 	-I$(BCCDIR_SRC)/cc \
 	-I$(BCCDIR_SRC)/cc/frontends/b \
 	-I$(BCCDIR_SRC)/cc/frontends/clang \
@@ -73,6 +75,17 @@ $(STATIC_OBJDIR)/%.c.o: %.c | $(STATIC_OBJDIR)
 $(STATIC_OBJDIR)/%.o: % | $(STATIC_OBJDIR)
 	$(call msg,CXX,$@)
 	$(CXX) $(CFLAGS_CXX) -c $< -o $@
+
+$(STATIC_OBJDIR)/bcc_syms.cc.o: syms.h bcc_symcache_stats.h
+
+# BCC's usdt.h includes syms.h from its own directory.
+$(STATIC_OBJDIR)/usdt/usdt.cc.o $(STATIC_OBJDIR)/usdt/usdt_args.cc.o: $(STATIC_OBJDIR)/usdt.h $(STATIC_OBJDIR)/syms.h bcc_symcache_stats.h
+
+$(STATIC_OBJDIR)/usdt.h: $(BCCDIR_SRC)/cc/usdt.h | $(STATIC_OBJDIR)
+	$(Q)cp $< $@
+
+$(STATIC_OBJDIR)/syms.h: syms.h | $(STATIC_OBJDIR)
+	$(Q)cp $< $@
 
 clean:
 	@rm -rf $(STATIC_OBJS) $(STATIC_OBJS_C) $(STATIC_OBJDIR) ./libbcc.a

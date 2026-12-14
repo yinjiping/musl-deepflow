@@ -36,7 +36,7 @@
 
 ino_t ProcStat::getinode_() {
   struct stat s;
-  return (!stat(procfs_.c_str(), &s)) ? s.st_ino : -1;
+  return (!stat(procfs_, &s)) ? s.st_ino : -1;
 }
 
 bool ProcStat::is_stale() {
@@ -44,8 +44,10 @@ bool ProcStat::is_stale() {
   return (cur_inode > 0) && (cur_inode != inode_);
 }
 
-ProcStat::ProcStat(int pid)
-    : procfs_(tfm::format("/proc/%d/exe", pid)), inode_(getinode_()) {}
+ProcStat::ProcStat(int pid) {
+  std::snprintf(procfs_, sizeof(procfs_), "/proc/%d/exe", pid);
+  inode_ = getinode_();
+}
 
 void KSyms::_add_symbol(const char *symname, const char *modname, uint64_t addr, void *p) {
   KSyms *ks = static_cast<KSyms *>(p);
@@ -103,7 +105,8 @@ bool KSyms::resolve_name(const char *_unused, const char *name,
 }
 
 ProcSyms::ProcSyms(int pid, struct bcc_symbol_option *option)
-    : pid_(pid), procstat_(pid) {
+    : pid_(pid), modules_(CacheAllocator<Module>(&allocated_bytes_)),
+      procstat_(pid) {
   if (option)
     std::memcpy(&symbol_option_, option, sizeof(bcc_symbol_option));
   else
@@ -126,6 +129,16 @@ void ProcSyms::refresh() {
   procstat_.reset();
 }
 
+bool ProcSyms::get_stats(int pid, struct bcc_symcache_stats *stats) const {
+  if (pid != pid_)
+    return false;
+
+  for (const Module &module : modules_)
+    stats->symbol_count += module.syms_.size();
+  stats->allocated_bytes = sizeof(*this) + allocated_bytes_;
+  return true;
+}
+
 int ProcSyms::_add_module(mod_info *mod, int enter_ns, void *payload) {
   ProcSyms *ps = static_cast<ProcSyms *>(payload);
   std::string ns_relative_path = tfm::format("/proc/%d/root%s", ps->pid_, mod->name);
@@ -135,7 +148,7 @@ int ProcSyms::_add_module(mod_info *mod, int enter_ns, void *payload) {
       [=](const ProcSyms::Module &m) { return m.name_ == mod->name; });
   if (it == ps->modules_.end()) {
     auto module = Module(
-        mod->name, modpath, &ps->symbol_option_);
+        mod->name, modpath, &ps->symbol_option_, &ps->allocated_bytes_);
 
     // pid/maps doesn't account for file_offset of text within the ELF.
     // It only gives the mmap offset. We need the real offset for symbol
@@ -220,12 +233,16 @@ bool ProcSyms::resolve_name(const char *module, const char *name,
 }
 
 ProcSyms::Module::Module(const char *name, const char *path,
-    struct bcc_symbol_option *option)
-    : name_(name),
-      path_(path),
+    struct bcc_symbol_option *option, uint64_t *allocated_bytes)
+    : name_(name, CacheAllocator<char>(allocated_bytes)),
+      path_(path, CacheAllocator<char>(allocated_bytes)),
+      ranges_(CacheAllocator<Range>(allocated_bytes)),
       loaded_(false),
       symbol_option_(option),
-      type_(ModuleType::UNKNOWN) {
+      type_(ModuleType::UNKNOWN),
+      symnames_(0, CacheStringHash(), std::equal_to<CacheString>(),
+                CacheAllocator<CacheString>(allocated_bytes)),
+      syms_(CacheAllocator<Symbol>(allocated_bytes)) {
   int elf_type = bcc_elf_get_type(path_.c_str());
   // The Module is an ELF file
   if (elf_type >= 0) {
@@ -249,7 +266,7 @@ ProcSyms::Module::Module(const char *name, const char *path,
 int ProcSyms::Module::_add_symbol(const char *symname, uint64_t start,
                                   uint64_t size, void *p) {
   Module *m = static_cast<Module *>(p);
-  auto res = m->symnames_.emplace(symname);
+  auto res = m->symnames_.emplace(symname, m->name_.get_allocator());
   m->syms_.emplace_back(&*(res.first), start, size);
   return 0;
 }
@@ -378,7 +395,8 @@ bool ProcSyms::Module::find_addr(uint64_t offset, struct bcc_symbol *sym) {
     if (offset < it->start + it->size) {
       // Resolve and cache the symbol name if necessary
       if (!it->is_name_resolved) {
-        std::string sym_name(it->data.name_idx.str_len + 1, '\0');
+        CacheString sym_name(it->data.name_idx.str_len + 1, '\0',
+                             name_.get_allocator());
         if (bcc_elf_symbol_str(path_.c_str(), it->data.name_idx.section_idx,
               it->data.name_idx.str_table_idx, &sym_name[0], sym_name.size(),
               it->data.name_idx.debugfile))
@@ -496,6 +514,17 @@ void *bcc_symcache_new(int pid, struct bcc_symbol_option *option) {
   if (pid < 0)
     return static_cast<void *>(new KSyms());
   return static_cast<void *>(new ProcSyms(pid, option));
+}
+
+int bcc_symcache_get_stats(const void *resolver, int pid,
+                          struct bcc_symcache_stats *stats) {
+  if (!stats)
+    return -1;
+  *stats = {};
+  if (!resolver || pid <= 0)
+    return -1;
+  const auto *cache = static_cast<const SymbolCache *>(resolver);
+  return cache->get_stats(pid, stats) ? 0 : -1;
 }
 
 void bcc_free_symcache(void *symcache, int pid) {
