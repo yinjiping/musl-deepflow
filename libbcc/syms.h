@@ -17,6 +17,7 @@
 #define DEEPFLOW_LIBBCC_SYMS_H
 
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
@@ -81,20 +82,32 @@ class ProcSyms : SymbolCache {
 
   public:
     using value_type = T;
+    using size_type = size_t;
+    using difference_type = std::ptrdiff_t;
+    using pointer = T *;
+    using const_pointer = const T *;
+    using reference = T &;
+    using const_reference = const T &;
 
-    explicit CacheAllocator(uint64_t *bytes) noexcept : bytes_(bytes) {}
+    template <typename U> struct rebind {
+      using other = CacheAllocator<U>;
+    };
+
+    explicit CacheAllocator(uint64_t *bytes = nullptr) noexcept : bytes_(bytes) {}
 
     template <typename U>
     CacheAllocator(const CacheAllocator<U> &other) noexcept : bytes_(other.bytes_) {}
 
     T *allocate(size_t count) {
       T *memory = std::allocator<T>().allocate(count);
-      *bytes_ += count * sizeof(T);
+      if (bytes_)
+        *bytes_ += count * sizeof(T);
       return memory;
     }
 
     void deallocate(T *memory, size_t count) noexcept {
-      *bytes_ -= count * sizeof(T);
+      if (bytes_)
+        *bytes_ -= count * sizeof(T);
       std::allocator<T>().deallocate(memory, count);
     }
 
