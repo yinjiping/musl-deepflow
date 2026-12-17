@@ -378,17 +378,91 @@ static int find_debuglink(Elf *e, char **debug_file, unsigned int *crc) {
 
 static int find_buildid(Elf *e, char *buildid) {
   Elf_Data *data = get_section_elf_data(e, ".note.gnu.build-id");
-  if (!data || data->d_size <= 16 || strcmp((char *)data->d_buf + 12, "GNU"))
+  GElf_Nhdr header;
+  size_t name_offset, desc_offset;
+  if (!data || !data->d_buf ||
+      !gelf_getnote(data, 0, &header, &name_offset, &desc_offset) ||
+      header.n_type != NT_GNU_BUILD_ID || header.n_namesz != sizeof("GNU") ||
+      !header.n_descsz || header.n_descsz > BPF_BUILD_ID_SIZE ||
+      name_offset > data->d_size || data->d_size - name_offset < sizeof("GNU") ||
+      desc_offset > data->d_size || data->d_size - desc_offset < header.n_descsz ||
+      memcmp((const char *)data->d_buf + name_offset, "GNU", sizeof("GNU")))
     return 0;
 
-  char *buf = (char *)data->d_buf + 16;
-  size_t length = data->d_size - 16;
-  size_t i = 0;
-  for (i = 0; i < length; ++i) {
+  const unsigned char *buf = (const unsigned char *)data->d_buf + desc_offset;
+  for (size_t i = 0; i < header.n_descsz; ++i)
     sprintf(buildid + (i * 2), "%02hhx", buf[i]);
-  }
 
   return 1;
+}
+
+static int equal_section_data(Elf_Scn *left, Elf_Scn *right) {
+  GElf_Shdr lh, rh;
+  if (!left || !right || !gelf_getshdr(left, &lh) || !gelf_getshdr(right, &rh) ||
+      lh.sh_type != rh.sh_type || lh.sh_flags != rh.sh_flags || lh.sh_size != rh.sh_size)
+    return 0;
+  if (!lh.sh_size)
+    return 1;
+
+  Elf_Data *ld = elf_rawdata(left, NULL);
+  Elf_Data *rd = elf_rawdata(right, NULL);
+  return ld && rd && ld->d_buf && rd->d_buf && ld->d_size == lh.sh_size &&
+         rd->d_size == rh.sh_size && !memcmp(ld->d_buf, rd->d_buf, ld->d_size);
+}
+
+static int equal_symbol_tables(Elf *left, Elf *right) {
+  GElf_Ehdr le, re;
+  size_t left_count, right_count;
+  if (!gelf_getehdr(left, &le) || !gelf_getehdr(right, &re) ||
+      le.e_ident[EI_CLASS] != re.e_ident[EI_CLASS] ||
+      le.e_ident[EI_DATA] != re.e_ident[EI_DATA] || le.e_machine != re.e_machine ||
+      le.e_type != re.e_type || le.e_flags != re.e_flags ||
+      elf_getshdrnum(left, &left_count) != 0 || elf_getshdrnum(right, &right_count) != 0 ||
+      left_count != right_count)
+    return 0;
+
+  for (size_t i = 1; i < left_count; ++i) {
+    Elf_Scn *ls = elf_getscn(left, i);
+    Elf_Scn *rs = elf_getscn(right, i);
+    GElf_Shdr lh, rh;
+    if (!ls || !rs || !gelf_getshdr(ls, &lh) || !gelf_getshdr(rs, &rh))
+      return 0;
+    if (lh.sh_type != SHT_SYMTAB && lh.sh_type != SHT_DYNSYM &&
+        rh.sh_type != SHT_SYMTAB && rh.sh_type != SHT_DYNSYM)
+      continue;
+    if (lh.sh_link != rh.sh_link || lh.sh_entsize != rh.sh_entsize ||
+        !equal_section_data(ls, rs) ||
+        !equal_section_data(elf_getscn(left, lh.sh_link), elf_getscn(right, rh.sh_link)))
+      return 0;
+  }
+
+  if (le.e_machine == EM_PPC64) {
+    GElf_Shdr lh, rh;
+    size_t li, ri;
+    Elf_Scn *ls = get_section(left, ".opd", &lh, &li);
+    Elf_Scn *rs = get_section(right, ".opd", &rh, &ri);
+    if (ls || rs)
+      return ls && rs && li == ri && lh.sh_addr == rh.sh_addr && equal_section_data(ls, rs);
+  }
+  return 1;
+}
+
+/* The shared index uses the ELF's own symbol and string tables. Its callers
+ * verify the .text mapping and symbol options separately. */
+int bcc_elf_equal_symbol_tables(const char *left_path, const char *right_path) {
+  Elf *left, *right;
+  int lfd, rfd;
+  int equal = 0;
+  if (openelf(left_path, &left, &lfd) != 0)
+    return 0;
+  if (openelf(right_path, &right, &rfd) == 0) {
+    equal = equal_symbol_tables(left, right);
+    elf_end(right);
+    close(rfd);
+  }
+  elf_end(left);
+  close(lfd);
+  return equal;
 }
 
 // The CRC algorithm used by GNU debuglink. Taken from:
