@@ -295,6 +295,7 @@ void ProcSyms::Module::load_sym_table() {
       bcc_elf_foreach_sym_lazy(path_.c_str(), _add_symbol_lazy, symbol_option_, this);
     else
       bcc_elf_foreach_sym(path_.c_str(), _add_symbol, symbol_option_, this);
+    syms_.shrink_to_fit();
   }
   if (type_ == ModuleType::VDSO)
     bcc_elf_foreach_vdso_sym(_add_symbol, this);
