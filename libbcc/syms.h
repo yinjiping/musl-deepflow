@@ -166,6 +166,9 @@ class ProcSyms : SymbolCache {
     }
   };
 
+  using Symbols = std::vector<Symbol, CacheAllocator<Symbol>>;
+  struct SharedSymbols;
+
   enum class ModuleType {
     UNKNOWN,
     EXEC,
@@ -200,11 +203,22 @@ class ProcSyms : SymbolCache {
     uint64_t elf_so_offset_;
     uint64_t elf_so_addr_;
 
+    pid_t mapped_pid_ = 0;
+    dev_t mapped_device_ = 0;
+    ino_t mapped_inode_ = 0;
+    std::shared_ptr<const SharedSymbols> shared_symbols_;
+
     std::unordered_set<CacheString, CacheStringHash, std::equal_to<CacheString>,
                        CacheAllocator<CacheString>> symnames_;
-    std::vector<Symbol, CacheAllocator<Symbol>> syms_;
+    using NameEntry = std::pair<const size_t, const CacheString *>;
+    std::unordered_map<size_t, const CacheString *, std::hash<size_t>,
+                       std::equal_to<size_t>, CacheAllocator<NameEntry>> shared_names_;
+    Symbols syms_;
 
     void load_sym_table();
+    std::shared_ptr<const SharedSymbols> load_shared_symbols();
+    const CacheString *load_symbol_name(const Symbol &symbol, const char *path);
+    const CacheString *symbol_name(size_t index);
 
     bool contains(uint64_t addr, uint64_t &offset) const;
     uint64_t start() const { return ranges_.begin()->start; }
@@ -237,6 +251,7 @@ public:
   virtual bool resolve_name(const char *module, const char *name,
                             uint64_t *addr) override;
   bool get_stats(int pid, struct bcc_symcache_stats *stats) const override;
+  static int get_shared_stats(struct bcc_symcache_stats *stats);
 };
 
 class BuildSyms {

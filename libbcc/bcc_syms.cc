@@ -24,6 +24,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <cstdio>
+#include <map>
+#include <mutex>
+#include <tuple>
 
 #include "bcc_elf.h"
 #include "bcc_perf_map.h"
@@ -169,6 +172,15 @@ int ProcSyms::_add_module(mod_info *mod, int enter_ns, void *payload) {
     else
       return 0;
   }
+  const dev_t mapped_device = makedev(mod->dev_major, mod->dev_minor);
+  if (it->ranges_.empty()) {
+    it->mapped_pid_ = ps->pid_;
+    it->mapped_device_ = mapped_device;
+    it->mapped_inode_ = mod->inode;
+  } else if (it->mapped_device_ != mapped_device || it->mapped_inode_ != mod->inode) {
+    // One path can describe multiple backing files in the same process.
+    it->mapped_inode_ = 0;
+  }
   it->ranges_.emplace_back(mod->start_addr, mod->end_addr, mod->file_offset);
   // perf-PID map is added last. We try both inside the Process's mount
   // namespace + chroot, and in global /tmp. Make sure we only add one.
@@ -240,8 +252,11 @@ ProcSyms::Module::Module(const char *name, const char *path,
       loaded_(false),
       symbol_option_(option),
       type_(ModuleType::UNKNOWN),
+      elf_so_offset_(0),
+      elf_so_addr_(0),
       symnames_(0, CacheStringHash(), std::equal_to<CacheString>(),
                 CacheAllocator<CacheString>(allocated_bytes)),
+      shared_names_(CacheAllocator<NameEntry>(allocated_bytes)),
       syms_(CacheAllocator<Symbol>(allocated_bytes)) {
   int elf_type = bcc_elf_get_type(path_.c_str());
   // The Module is an ELF file
@@ -257,10 +272,115 @@ ProcSyms::Module::Module(const char *name, const char *path,
     type_ = ModuleType::PERF_MAP;
   else if (bcc_elf_is_vdso(name_.c_str()) == 1)
     type_ = ModuleType::VDSO;
+}
 
-  // Will be stored later
-  elf_so_offset_ = 0;
-  elf_so_addr_ = 0;
+struct ProcSyms::SharedSymbols {
+  using Key = std::tuple<dev_t, ino_t, dev_t, ino_t, off_t, time_t, long,
+                         time_t, long, uint32_t>;
+  struct Registry {
+    std::mutex mutex;
+    std::map<Key, std::weak_ptr<const SharedSymbols>> tables;
+  };
+
+  static Registry &registry() {
+    static Registry cache;
+    return cache;
+  }
+
+  static Key key(dev_t mapped_device, ino_t mapped_inode, const struct stat &st,
+                 uint32_t symbol_types) {
+    return std::make_tuple(mapped_device, mapped_inode, st.st_dev, st.st_ino,
+                           st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                           st.st_ctim.tv_sec, st.st_ctim.tv_nsec, symbol_types);
+  }
+
+  explicit SharedSymbols(ebpf::FileDesc fd)
+      : fd_(std::move(fd)), symbols_(CacheAllocator<Symbol>(&allocated_bytes_)) {
+    std::snprintf(path_, sizeof(path_), "/proc/self/fd/%d", static_cast<int>(fd_));
+  }
+
+  ebpf::FileDesc fd_;
+  char path_[64];
+  uint64_t allocated_bytes_ = 0;
+  uint64_t elf_so_addr_ = 0;
+  uint64_t elf_so_offset_ = 0;
+  Symbols symbols_;
+};
+
+std::shared_ptr<const ProcSyms::SharedSymbols> ProcSyms::Module::load_shared_symbols() {
+  const char *basename = strrchr(name_.c_str(), '/');
+  if (strcmp(basename ? basename + 1 : name_.c_str(), "libjvm.so") ||
+      mapped_pid_ <= 0 || mapped_inode_ == 0 || ranges_.empty() ||
+      !symbol_option_->lazy_symbolize || symbol_option_->use_debug_file)
+    return {};
+
+  const auto &range = ranges_.front();
+  const auto map_file = tfm::format("/proc/%d/map_files/%x-%x", mapped_pid_,
+                                    range.start, range.end);
+  ebpf::FileDesc fd(open(map_file.c_str(), O_RDONLY | O_CLOEXEC));
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_ino != mapped_inode_)
+    return {};
+
+  const auto key = SharedSymbols::key(mapped_device_, mapped_inode_, st,
+                                      symbol_option_->use_symbol_type);
+  auto &cache = SharedSymbols::registry();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  const auto found = cache.tables.find(key);
+  if (found != cache.tables.end()) {
+    if (auto existing = found->second.lock()) {
+      if (existing->elf_so_addr_ == elf_so_addr_ &&
+          existing->elf_so_offset_ == elf_so_offset_)
+        return existing;
+      return {};
+    }
+  }
+
+  // Build under the registry lock so simultaneous first lookups load just one
+  // table. Steady-state address lookups use the immutable table without it.
+  auto table = std::make_shared<SharedSymbols>(std::move(fd));
+  auto options = *symbol_option_;
+  if (bcc_elf_get_text_scn_info(table->path_, &table->elf_so_addr_,
+                               &table->elf_so_offset_) != 0 ||
+      table->elf_so_addr_ != elf_so_addr_ || table->elf_so_offset_ != elf_so_offset_ ||
+      bcc_elf_foreach_sym_lazy(table->path_, _add_symbol_lazy, &options,
+                               &table->symbols_) != 0 ||
+      table->symbols_.empty() || fstat(table->fd_, &st) != 0 ||
+      SharedSymbols::key(mapped_device_, mapped_inode_, st, options.use_symbol_type) != key)
+    return {};
+
+  table->symbols_.shrink_to_fit();
+  std::sort(table->symbols_.begin(), table->symbols_.end());
+
+  for (auto it = cache.tables.begin(); it != cache.tables.end();) {
+    if (it->second.expired())
+      it = cache.tables.erase(it);
+    else
+      ++it;
+  }
+  cache.tables.emplace(key, table);
+  return table;
+}
+
+int ProcSyms::get_shared_stats(struct bcc_symcache_stats *stats) {
+  if (!stats)
+    return -1;
+  *stats = {};
+  auto &cache = SharedSymbols::registry();
+  std::unique_lock<std::mutex> lock(cache.mutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return -1;
+
+  for (auto it = cache.tables.begin(); it != cache.tables.end();) {
+    if (auto table = it->second.lock()) {
+      stats->symbol_count += table->symbols_.size();
+      stats->allocated_bytes += sizeof(*table) + table->allocated_bytes_;
+      ++it;
+    } else {
+      it = cache.tables.erase(it);
+    }
+  }
+  return 0;
 }
 
 int ProcSyms::Module::_add_symbol(const char *symname, uint64_t start,
@@ -274,8 +394,8 @@ int ProcSyms::Module::_add_symbol(const char *symname, uint64_t start,
 int ProcSyms::Module::_add_symbol_lazy(size_t section_idx, size_t str_table_idx,
                                        size_t str_len, uint64_t start,
                                        uint64_t size, int debugfile, void *p) {
-  Module *m = static_cast<Module *>(p);
-  m->syms_.emplace_back(
+  auto *symbols = static_cast<Symbols *>(p);
+  symbols->emplace_back(
       section_idx, str_table_idx, str_len, start, size, debugfile);
   return 0;
 }
@@ -288,11 +408,17 @@ void ProcSyms::Module::load_sym_table() {
   if (type_ == ModuleType::UNKNOWN)
     return;
 
+  if (type_ == ModuleType::SO) {
+    shared_symbols_ = load_shared_symbols();
+    if (shared_symbols_)
+      return;
+  }
+
   if (type_ == ModuleType::PERF_MAP)
     bcc_perf_map_foreach_sym(path_.c_str(), _add_symbol, this);
   if (type_ == ModuleType::EXEC || type_ == ModuleType::SO) {
     if (symbol_option_->lazy_symbolize)
-      bcc_elf_foreach_sym_lazy(path_.c_str(), _add_symbol_lazy, symbol_option_, this);
+      bcc_elf_foreach_sym_lazy(path_.c_str(), _add_symbol_lazy, symbol_option_, &syms_);
     else
       bcc_elf_foreach_sym(path_.c_str(), _add_symbol, symbol_option_, this);
     syms_.shrink_to_fit();
@@ -360,14 +486,48 @@ bool ProcSyms::Module::find_name(const char *symname, uint64_t *addr) {
   return true;
 }
 
+const ProcSyms::CacheString *ProcSyms::Module::load_symbol_name(const Symbol &symbol,
+                                                               const char *path) {
+  const auto &idx = symbol.data.name_idx;
+  CacheString name(idx.str_len + 1, '\0', name_.get_allocator());
+  if (bcc_elf_symbol_str(path, idx.section_idx, idx.str_table_idx, &name[0],
+                        name.size(), idx.debugfile))
+    return nullptr;
+  return &*symnames_.emplace(std::move(name)).first;
+}
+
+const ProcSyms::CacheString *ProcSyms::Module::symbol_name(size_t index) {
+  if (shared_symbols_) {
+    auto cached = shared_names_.find(index);
+    if (cached != shared_names_.end())
+      return cached->second;
+    const auto *name = load_symbol_name(shared_symbols_->symbols_[index],
+                                        shared_symbols_->path_);
+    if (name)
+      shared_names_.emplace(index, name);
+    return name;
+  }
+
+  auto &symbol = syms_[index];
+  if (!symbol.is_name_resolved) {
+    const auto *name = load_symbol_name(symbol, path_.c_str());
+    if (!name)
+      return nullptr;
+    symbol.data.name = name;
+    symbol.is_name_resolved = true;
+  }
+  return symbol.data.name;
+}
+
 bool ProcSyms::Module::find_addr(uint64_t offset, struct bcc_symbol *sym) {
   load_sym_table();
 
   sym->module = name_.c_str();
   sym->offset = offset;
 
-  auto it = std::upper_bound(syms_.begin(), syms_.end(), Symbol(nullptr, offset, 0));
-  if (it == syms_.begin())
+  const auto &symbols = shared_symbols_ ? shared_symbols_->symbols_ : syms_;
+  auto it = std::upper_bound(symbols.begin(), symbols.end(), Symbol(nullptr, offset, 0));
+  if (it == symbols.begin())
     return false;
 
   // 'it' points to the symbol whose start address is strictly greater than
@@ -394,27 +554,17 @@ bool ProcSyms::Module::find_addr(uint64_t offset, struct bcc_symbol *sym) {
   uint64_t limit = it->start;
   for (; offset >= it->start; --it) {
     if (offset < it->start + it->size) {
-      // Resolve and cache the symbol name if necessary
-      if (!it->is_name_resolved) {
-        CacheString sym_name(it->data.name_idx.str_len + 1, '\0',
-                             name_.get_allocator());
-        if (bcc_elf_symbol_str(path_.c_str(), it->data.name_idx.section_idx,
-              it->data.name_idx.str_table_idx, &sym_name[0], sym_name.size(),
-              it->data.name_idx.debugfile))
-          break;
-
-        it->data.name = &*(symnames_.emplace(std::move(sym_name)).first);
-        it->is_name_resolved = true;
-      }
-
-      sym->name = it->data.name->c_str();
+      const auto *name = symbol_name(it - symbols.begin());
+      if (!name)
+        break;
+      sym->name = name->c_str();
       sym->offset = (offset - it->start);
       return true;
     }
     if (limit > it->start + it->size)
       break;
     // But don't step beyond begin()!
-    if (it == syms_.begin())
+    if (it == symbols.begin())
       break;
   }
 
@@ -526,6 +676,10 @@ int bcc_symcache_get_stats(const void *resolver, int pid,
     return -1;
   const auto *cache = static_cast<const SymbolCache *>(resolver);
   return cache->get_stats(pid, stats) ? 0 : -1;
+}
+
+int bcc_symcache_get_shared_stats(struct bcc_symcache_stats *stats) {
+  return ProcSyms::get_shared_stats(stats);
 }
 
 void bcc_free_symcache(void *symcache, int pid) {
