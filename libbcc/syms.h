@@ -168,6 +168,7 @@ class ProcSyms : SymbolCache {
 
   using Symbols = std::vector<Symbol, CacheAllocator<Symbol>>;
   struct SharedSymbols;
+  struct SharedAlias;
 
   enum class ModuleType {
     UNKNOWN,
@@ -207,6 +208,7 @@ class ProcSyms : SymbolCache {
     dev_t mapped_device_ = 0;
     ino_t mapped_inode_ = 0;
     std::shared_ptr<const SharedSymbols> shared_symbols_;
+    std::shared_ptr<const SharedAlias> shared_alias_;
 
     std::unordered_set<CacheString, CacheStringHash, std::equal_to<CacheString>,
                        CacheAllocator<CacheString>> symnames_;
@@ -217,6 +219,7 @@ class ProcSyms : SymbolCache {
 
     void load_sym_table();
     std::shared_ptr<const SharedSymbols> load_shared_symbols();
+    std::string map_file_path() const;
     const CacheString *load_symbol_name(const Symbol &symbol, const char *path);
     const CacheString *symbol_name(size_t index);
 

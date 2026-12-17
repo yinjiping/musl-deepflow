@@ -37,6 +37,8 @@
 
 #include "syms.h"
 
+extern "C" int bcc_elf_equal_symbol_tables(const char *left_path, const char *right_path);
+
 ino_t ProcStat::getinode_() {
   struct stat s;
   return (!stat(procfs_, &s)) ? s.st_ino : -1;
@@ -274,12 +276,35 @@ ProcSyms::Module::Module(const char *name, const char *path,
     type_ = ModuleType::VDSO;
 }
 
+struct ProcSyms::SharedAlias {
+  explicit SharedAlias(std::shared_ptr<const SharedSymbols> table)
+      : table_(std::move(table)) {}
+
+  const std::shared_ptr<const SharedSymbols> table_;
+};
+
 struct ProcSyms::SharedSymbols {
-  using Key = std::tuple<dev_t, ino_t, dev_t, ino_t, off_t, time_t, long,
-                         time_t, long, uint32_t>;
+  using FileVersion = std::tuple<dev_t, ino_t, off_t, time_t, long, time_t, long>;
+  using Key = std::tuple<dev_t, ino_t, FileVersion, uint32_t>;
   struct Registry {
     std::mutex mutex;
     std::map<Key, std::weak_ptr<const SharedSymbols>> tables;
+    std::map<Key, std::weak_ptr<const SharedAlias>> aliases;
+
+    template <typename Entries>
+    static void erase_expired(Entries &entries) {
+      for (auto it = entries.begin(); it != entries.end();) {
+        if (it->second.expired())
+          it = entries.erase(it);
+        else
+          ++it;
+      }
+    }
+
+    void prune() {
+      erase_expired(tables);
+      erase_expired(aliases);
+    }
   };
 
   static Registry &registry() {
@@ -287,25 +312,36 @@ struct ProcSyms::SharedSymbols {
     return cache;
   }
 
-  static Key key(dev_t mapped_device, ino_t mapped_inode, const struct stat &st,
-                 uint32_t symbol_types) {
-    return std::make_tuple(mapped_device, mapped_inode, st.st_dev, st.st_ino,
-                           st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
-                           st.st_ctim.tv_sec, st.st_ctim.tv_nsec, symbol_types);
+  static FileVersion version(const struct stat &st) {
+    return std::make_tuple(st.st_dev, st.st_ino, st.st_size,
+                           st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                           st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
   }
 
-  explicit SharedSymbols(ebpf::FileDesc fd)
-      : fd_(std::move(fd)), symbols_(CacheAllocator<Symbol>(&allocated_bytes_)) {
+  SharedSymbols(ebpf::FileDesc fd, const Key &key)
+      : key_(key), fd_(std::move(fd)), symbols_(CacheAllocator<Symbol>(&allocated_bytes_)) {
     std::snprintf(path_, sizeof(path_), "/proc/self/fd/%d", static_cast<int>(fd_));
   }
 
+  bool file_is_current() const {
+    struct stat st;
+    return fstat(fd_, &st) == 0 && version(st) == std::get<2>(key_);
+  }
+
+  const Key key_;
   ebpf::FileDesc fd_;
   char path_[64];
+  char build_id_[BPF_BUILD_ID_SIZE * 2 + 1]{};
   uint64_t allocated_bytes_ = 0;
   uint64_t elf_so_addr_ = 0;
   uint64_t elf_so_offset_ = 0;
   Symbols symbols_;
 };
+
+std::string ProcSyms::Module::map_file_path() const {
+  const auto &range = ranges_.front();
+  return tfm::format("/proc/%d/map_files/%x-%x", mapped_pid_, range.start, range.end);
+}
 
 std::shared_ptr<const ProcSyms::SharedSymbols> ProcSyms::Module::load_shared_symbols() {
   const char *basename = strrchr(name_.c_str(), '/');
@@ -314,16 +350,14 @@ std::shared_ptr<const ProcSyms::SharedSymbols> ProcSyms::Module::load_shared_sym
       !symbol_option_->lazy_symbolize || symbol_option_->use_debug_file)
     return {};
 
-  const auto &range = ranges_.front();
-  const auto map_file = tfm::format("/proc/%d/map_files/%x-%x", mapped_pid_,
-                                    range.start, range.end);
+  const auto map_file = map_file_path();
   ebpf::FileDesc fd(open(map_file.c_str(), O_RDONLY | O_CLOEXEC));
   struct stat st;
   if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_ino != mapped_inode_)
     return {};
 
-  const auto key = SharedSymbols::key(mapped_device_, mapped_inode_, st,
-                                      symbol_option_->use_symbol_type);
+  const auto key = std::make_tuple(mapped_device_, mapped_inode_, SharedSymbols::version(st),
+                                   uint32_t(symbol_option_->use_symbol_type));
   auto &cache = SharedSymbols::registry();
   std::lock_guard<std::mutex> lock(cache.mutex);
   const auto found = cache.tables.find(key);
@@ -335,29 +369,56 @@ std::shared_ptr<const ProcSyms::SharedSymbols> ProcSyms::Module::load_shared_sym
       return {};
     }
   }
+  const auto alias = cache.aliases.find(key);
+  if (alias != cache.aliases.end()) {
+    if (auto existing = alias->second.lock()) {
+      if (existing->table_->elf_so_addr_ != elf_so_addr_ ||
+          existing->table_->elf_so_offset_ != elf_so_offset_)
+        return {};
+      shared_alias_ = std::move(existing);
+      return shared_alias_->table_;
+    }
+  }
+  cache.prune();
 
   // Build under the registry lock so simultaneous first lookups load just one
   // table. Steady-state address lookups use the immutable table without it.
-  auto table = std::make_shared<SharedSymbols>(std::move(fd));
+  auto table = std::make_shared<SharedSymbols>(std::move(fd), key);
   auto options = *symbol_option_;
   if (bcc_elf_get_text_scn_info(table->path_, &table->elf_so_addr_,
                                &table->elf_so_offset_) != 0 ||
-      table->elf_so_addr_ != elf_so_addr_ || table->elf_so_offset_ != elf_so_offset_ ||
-      bcc_elf_foreach_sym_lazy(table->path_, _add_symbol_lazy, &options,
-                               &table->symbols_) != 0 ||
-      table->symbols_.empty() || fstat(table->fd_, &st) != 0 ||
-      SharedSymbols::key(mapped_device_, mapped_inode_, st, options.use_symbol_type) != key)
+      table->elf_so_addr_ != elf_so_addr_ || table->elf_so_offset_ != elf_so_offset_)
+    return {};
+
+  if (bcc_elf_get_buildid(table->path_, table->build_id_) == 0) {
+    for (const auto &entry : cache.tables) {
+      auto existing = entry.second.lock();
+      if (!existing || std::get<3>(existing->key_) != options.use_symbol_type ||
+          strcmp(existing->build_id_, table->build_id_) ||
+          existing->elf_so_addr_ != elf_so_addr_ ||
+          existing->elf_so_offset_ != elf_so_offset_ ||
+          !existing->file_is_current() ||
+          !bcc_elf_equal_symbol_tables(existing->path_, table->path_) ||
+          !existing->file_is_current())
+        continue;
+
+      if (!table->file_is_current())
+        return {};
+      // An alias key lives only while resolvers use this particular file.
+      shared_alias_ = std::make_shared<SharedAlias>(std::move(existing));
+      cache.aliases.emplace(key, shared_alias_);
+      return shared_alias_->table_;
+    }
+  }
+
+  if (bcc_elf_foreach_sym_lazy(table->path_, _add_symbol_lazy, &options,
+                              &table->symbols_) != 0 ||
+      table->symbols_.empty() || !table->file_is_current())
     return {};
 
   table->symbols_.shrink_to_fit();
   std::sort(table->symbols_.begin(), table->symbols_.end());
 
-  for (auto it = cache.tables.begin(); it != cache.tables.end();) {
-    if (it->second.expired())
-      it = cache.tables.erase(it);
-    else
-      ++it;
-  }
   cache.tables.emplace(key, table);
   return table;
 }
@@ -371,14 +432,16 @@ int ProcSyms::get_shared_stats(struct bcc_symcache_stats *stats) {
   if (!lock.owns_lock())
     return -1;
 
-  for (auto it = cache.tables.begin(); it != cache.tables.end();) {
-    if (auto table = it->second.lock()) {
+  cache.prune();
+  for (const auto &entry : cache.tables) {
+    if (auto table = entry.second.lock()) {
       stats->symbol_count += table->symbols_.size();
       stats->allocated_bytes += sizeof(*table) + table->allocated_bytes_;
-      ++it;
-    } else {
-      it = cache.tables.erase(it);
     }
+  }
+  for (const auto &entry : cache.aliases) {
+    if (auto alias = entry.second.lock())
+      stats->allocated_bytes += sizeof(*alias);
   }
   return 0;
 }
@@ -501,8 +564,9 @@ const ProcSyms::CacheString *ProcSyms::Module::symbol_name(size_t index) {
     auto cached = shared_names_.find(index);
     if (cached != shared_names_.end())
       return cached->second;
-    const auto *name = load_symbol_name(shared_symbols_->symbols_[index],
-                                        shared_symbols_->path_);
+    const auto &symbol = shared_symbols_->symbols_[index];
+    const auto *name = shared_alias_ ? load_symbol_name(symbol, map_file_path().c_str())
+                                     : load_symbol_name(symbol, shared_symbols_->path_);
     if (name)
       shared_names_.emplace(index, name);
     return name;
