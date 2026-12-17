@@ -277,10 +277,14 @@ ProcSyms::Module::Module(const char *name, const char *path,
 }
 
 struct ProcSyms::SharedAlias {
-  explicit SharedAlias(std::shared_ptr<const SharedSymbols> table)
-      : table_(std::move(table)) {}
+  SharedAlias(std::shared_ptr<const SharedSymbols> table, ebpf::FileDesc fd)
+      : table_(std::move(table)), fd_(std::move(fd)) {
+    std::snprintf(path_, sizeof(path_), "/proc/self/fd/%d", static_cast<int>(fd_));
+  }
 
   const std::shared_ptr<const SharedSymbols> table_;
+  ebpf::FileDesc fd_;
+  char path_[64];
 };
 
 struct ProcSyms::SharedSymbols {
@@ -338,11 +342,6 @@ struct ProcSyms::SharedSymbols {
   Symbols symbols_;
 };
 
-std::string ProcSyms::Module::map_file_path() const {
-  const auto &range = ranges_.front();
-  return tfm::format("/proc/%d/map_files/%x-%x", mapped_pid_, range.start, range.end);
-}
-
 std::shared_ptr<const ProcSyms::SharedSymbols> ProcSyms::Module::load_shared_symbols() {
   const char *basename = strrchr(name_.c_str(), '/');
   if (strcmp(basename ? basename + 1 : name_.c_str(), "libjvm.so") ||
@@ -350,7 +349,9 @@ std::shared_ptr<const ProcSyms::SharedSymbols> ProcSyms::Module::load_shared_sym
       !symbol_option_->lazy_symbolize || symbol_option_->use_debug_file)
     return {};
 
-  const auto map_file = map_file_path();
+  const auto &range = ranges_.front();
+  const auto map_file = tfm::format("/proc/%d/map_files/%x-%x", mapped_pid_,
+                                    range.start, range.end);
   ebpf::FileDesc fd(open(map_file.c_str(), O_RDONLY | O_CLOEXEC));
   struct stat st;
   if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_ino != mapped_inode_)
@@ -404,8 +405,9 @@ std::shared_ptr<const ProcSyms::SharedSymbols> ProcSyms::Module::load_shared_sym
 
       if (!table->file_is_current())
         return {};
-      // An alias key lives only while resolvers use this particular file.
-      shared_alias_ = std::make_shared<SharedAlias>(std::move(existing));
+      // Keep the verified ELF available even if the process splits its VMA.
+      shared_alias_ = std::make_shared<SharedAlias>(std::move(existing),
+                                                   std::move(table->fd_));
       cache.aliases.emplace(key, shared_alias_);
       return shared_alias_->table_;
     }
@@ -564,9 +566,8 @@ const ProcSyms::CacheString *ProcSyms::Module::symbol_name(size_t index) {
     auto cached = shared_names_.find(index);
     if (cached != shared_names_.end())
       return cached->second;
-    const auto &symbol = shared_symbols_->symbols_[index];
-    const auto *name = shared_alias_ ? load_symbol_name(symbol, map_file_path().c_str())
-                                     : load_symbol_name(symbol, shared_symbols_->path_);
+    const char *path = shared_alias_ ? shared_alias_->path_ : shared_symbols_->path_;
+    const auto *name = load_symbol_name(shared_symbols_->symbols_[index], path);
     if (name)
       shared_names_.emplace(index, name);
     return name;

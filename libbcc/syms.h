@@ -219,7 +219,6 @@ class ProcSyms : SymbolCache {
 
     void load_sym_table();
     std::shared_ptr<const SharedSymbols> load_shared_symbols();
-    std::string map_file_path() const;
     const CacheString *load_symbol_name(const Symbol &symbol, const char *path);
     const CacheString *symbol_name(size_t index);
 
